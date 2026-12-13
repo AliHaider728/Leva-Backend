@@ -40,6 +40,116 @@ const jsonValue = (value: unknown, fallback: unknown) => {
   catch { return fallback; }
 };
 
+// ─── Sale widget (12.12) ────────────────────────────────────────────────────
+// Authoritative server-side configuration for the floating promotional widget.
+// The storefront keeps its own fallback default (leva-next/src/config/sale.ts);
+// this backend value always wins when present.
+const DEFAULT_SALE_WIDGET = {
+  enabled: true,
+  preText: 'SPECIAL SALE ON',
+  discountValue: 'EVERYTHING',
+  suffix: '',
+  title: '12.12',
+  subtitle: 'SALE',
+  tagline: 'Limited Time Only',
+  showCountdown: true,
+  endsAt: '2026-12-20T23:59:59+05:00',
+  countdownLabels: { days: 'Days', hours: 'Hours', minutes: 'Mins', seconds: 'Secs' },
+  ctaText: 'Shop Now',
+  ctaLink: '/shop',
+  colors: { background: '#fcdfe7', text: '#7a1b38', accent: '#9e2146', button: '#7a1b38', buttonText: '#ffffff' },
+};
+
+const HEX_COLOR_RE = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+
+class SaleWidgetStorageError extends Error {}
+
+const saleText = (value: unknown, fallback: string, maxLength: number) =>
+  cleanText(value, maxLength) || fallback;
+
+const saleColor = (value: unknown, fallback: string) =>
+  typeof value === 'string' && HEX_COLOR_RE.test(value.trim()) ? value.trim().toLowerCase() : fallback;
+
+const saleLink = (value: unknown, fallback: string) => {
+  const raw = String(value ?? '').trim();
+  // Same-site relative path only: starts with a single "/", no control chars,
+  // not a protocol-relative "//", and never into the admin area.
+  if (
+    /^\/(?!\/)[\w\-./?=&%+#,]*$/.test(raw) &&
+    raw.length <= 200 &&
+    !/^\/admin(?:\/|$)/i.test(raw) &&
+    !/\.\.(?:\/|$)/.test(raw)
+  ) return raw;
+  return fallback;
+};
+
+const saleDate = (value: unknown, fallback: string) => {
+  const raw = String(value ?? '').trim();
+  return raw && !Number.isNaN(Date.parse(raw)) ? raw.slice(0, 40) : fallback;
+};
+
+const sanitizeSaleWidget = (raw: unknown) => {
+  const d = DEFAULT_SALE_WIDGET;
+  const input = (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as Record<string, any>;
+  const labels = (input.countdownLabels && typeof input.countdownLabels === 'object' ? input.countdownLabels : {}) as Record<string, any>;
+  const colors = (input.colors && typeof input.colors === 'object' ? input.colors : {}) as Record<string, any>;
+  return {
+    enabled: typeof input.enabled === 'boolean' ? input.enabled : d.enabled,
+    preText: saleText(input.preText, d.preText, 24),
+    discountValue: saleText(input.discountValue, d.discountValue, 12),
+    suffix: saleText(input.suffix, d.suffix, 12),
+    title: saleText(input.title, d.title, 24),
+    subtitle: saleText(input.subtitle, d.subtitle, 40),
+    tagline: saleText(input.tagline, d.tagline, 120),
+    showCountdown: typeof input.showCountdown === 'boolean' ? input.showCountdown : d.showCountdown,
+    endsAt: saleDate(input.endsAt, d.endsAt),
+    countdownLabels: {
+      days: saleText(labels.days, d.countdownLabels.days, 16),
+      hours: saleText(labels.hours, d.countdownLabels.hours, 16),
+      minutes: saleText(labels.minutes, d.countdownLabels.minutes, 16),
+      seconds: saleText(labels.seconds, d.countdownLabels.seconds, 16),
+    },
+    ctaText: saleText(input.ctaText, d.ctaText, 32),
+    ctaLink: saleLink(input.ctaLink, d.ctaLink),
+    colors: {
+      background: saleColor(colors.background, d.colors.background),
+      text: saleColor(colors.text, d.colors.text),
+      accent: saleColor(colors.accent, d.colors.accent),
+      button: saleColor(colors.button, d.colors.button),
+      buttonText: saleColor(colors.buttonText, d.colors.buttonText),
+    },
+  };
+};
+
+// Best-effort read; returns null when the column has not been migrated yet or
+// the stored value is missing/malformed so the storefront uses its default.
+const readSaleWidget = async () => {
+  try {
+    const [rows] = await pool.execute('SELECT saleWidget FROM settings LIMIT 1');
+    const raw = (rows as any[])[0]?.saleWidget;
+    if (raw === null || raw === undefined) return null;
+    return sanitizeSaleWidget(typeof raw === 'string' ? JSON.parse(raw) : raw);
+  } catch (error: any) {
+    if (error?.code === 'ER_BAD_FIELD_ERROR') return null;
+    return null;
+  }
+};
+
+// Persist a sanitized value. Throws SaleWidgetStorageError when the column is
+// absent so callers can tell the admin to run the migration.
+const persistSaleWidget = async (raw: unknown, settingsId: string) => {
+  const value = sanitizeSaleWidget(raw);
+  try {
+    await pool.execute('UPDATE settings SET saleWidget = ? WHERE id = ?', [JSON.stringify(value), settingsId]);
+  } catch (error: any) {
+    if (error?.code === 'ER_BAD_FIELD_ERROR') {
+      throw new SaleWidgetStorageError('Sale widget storage is not ready. Run the 002_add_sale_widget migration first.');
+    }
+    throw error;
+  }
+  return value;
+};
+
 const getSettings = async () => {
   const [rows] = await pool.execute(`SELECT ${SETTINGS_COLS} FROM settings LIMIT 1`);
   let settings = (rows as any[])[0];
@@ -114,7 +224,10 @@ const toPublicSettings = async (settings: any) => {
     storefrontNavigation = normalizeStoredNavigation(DEFAULT_STOREFRONT_NAVIGATION);
   }
 
+  const saleWidget = await readSaleWidget();
+
   return {
+    saleWidget,
     storeName: settings?.storeName || process.env.STORE_NAME?.trim() || 'LEVA',
     routineDiscount,
     email: settings?.email || process.env.SUPPORT_EMAIL || 'care@leva.pk',
@@ -199,11 +312,35 @@ router.put('/', authenticateToken, requireAdmin, async (req: Request, res: Respo
         defaultMetaTitle, defaultMetaDescription, now, settings.id
       ]
     );
-    
+
+    // Explicitly handle the sale widget here too (the base UPDATE above ignores
+    // unknown fields). Guarded so a missing column does not break base settings.
+    if (req.body.saleWidget !== undefined) {
+      await persistSaleWidget(req.body.saleWidget, settings.id);
+    }
+
     const updated = await getSettings();
     res.json(await toPublicSettings(updated));
   } catch (error) {
+    if (error instanceof SaleWidgetStorageError) {
+      return res.status(503).json({ error: error.message });
+    }
     res.status(400).json({ error: 'Invalid store settings' });
+  }
+});
+
+// PUT sale widget only (Admin) — used by the admin "Sale Widget" panel so it
+// does not have to resubmit the entire store profile. Mirrors /social and /routine.
+router.put('/sale-widget', authenticateToken, requireAdmin, async (req: Request, res: Response) => {
+  try {
+    const settings = await getSettings();
+    const saved = await persistSaleWidget(req.body?.saleWidget ?? req.body, settings.id);
+    res.json({ saleWidget: saved });
+  } catch (error) {
+    if (error instanceof SaleWidgetStorageError) {
+      return res.status(503).json({ error: error.message });
+    }
+    res.status(400).json({ error: 'Could not save the sale widget.' });
   }
 });
 
