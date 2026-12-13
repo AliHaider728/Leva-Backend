@@ -44,8 +44,8 @@ const defaultAllowedOrigins = [
   'http://www.leva.pk',
   'http://admin.leva.pk',
   'https://leve-frontend-virid.vercel.app',
-  'http://localhost:3000',
-  'http://127.0.0.1:3000',
+  'http://localhost:3001',
+  'http://127.0.0.1:3001',
 ];
 
 const envFrontendOrigins = (process.env.FRONTEND_URL || '')
