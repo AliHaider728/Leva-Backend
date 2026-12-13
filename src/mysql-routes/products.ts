@@ -9,6 +9,7 @@ import {
   sanitizeAndScopeProductCss
 } from '../lib/productContent.js';
 import { normalizeInventory } from '../lib/inventory.js';
+import { attachBadges, applyBadgeId } from '../lib/badges.js';
 import crypto from 'crypto';
 
 const router = Router();
@@ -46,11 +47,11 @@ async function getFullProduct(conn: any, idOrSlug: string, adminRead = false) {
   );
   if ((rows as any[]).length === 0) return null;
   const p = (rows as any[])[0];
-  const enriched = await enrichProducts(conn, [p]);
+  const enriched = await enrichProducts(conn, [p], adminRead);
   return enriched[0] || null;
 }
 
-async function enrichProducts(conn: any, products: any[]) {
+async function enrichProducts(conn: any, products: any[], adminRead = false) {
   if (!products || products.length === 0) return [];
   const productIds = products.map(p => p.id);
   const placeholders = productIds.map(() => '?').join(',');
@@ -70,7 +71,7 @@ async function enrichProducts(conn: any, products: any[]) {
   (pcats as any[]).forEach(row => { if (!categoriesByProduct.has(row.product_id)) categoriesByProduct.set(row.product_id, []); categoriesByProduct.get(row.product_id).push(row); });
   (variants as any[]).forEach(row => { if (!variantsByProduct.has(row.product_id)) variantsByProduct.set(row.product_id, []); variantsByProduct.get(row.product_id).push(row); });
 
-  return products.map(p => {
+  const enriched = products.map(p => {
     const imgs = imagesByProduct.get(p.id) || [];
     const cats = categoriesByProduct.get(p.id) || [];
     const vars = variantsByProduct.get(p.id) || [];
@@ -110,6 +111,9 @@ async function enrichProducts(conn: any, products: any[]) {
       defaultAttributes: parseJson(p.defaultAttributes, {})
     };
   });
+
+  // Attach a resolved custom badge (migration-safe; storefront gets only active, non-expired badges).
+  return attachBadges(conn, enriched, !adminRead);
 }
 
 // ─── Routes ─────────────────────────────────────────────────────────────────
@@ -148,7 +152,7 @@ router.get('/', authenticateIfPresent, async (req: AuthRequest, res: Response) =
     const limitSQL = limit ? `LIMIT ${Math.min(Number(limit), 500)}` : '';
 
     const [rows] = await pool.execute(`SELECT ${PRODUCT_COLS} FROM products ${where} ORDER BY displayOrder ASC, createdAt DESC ${limitSQL}`, params);
-    res.json(await enrichProducts(pool, rows as any[]));
+    res.json(await enrichProducts(pool, rows as any[], adminRead));
   } catch (err: any) {
     res.status(500).json({ error: 'Unable to complete this request.' });
   }
@@ -200,6 +204,39 @@ router.get('/:idOrSlug', authenticateIfPresent, async (req: AuthRequest, res: Re
     res.json(product);
   } catch (err: any) {
     res.status(500).json({ error: 'Unable to complete this request.' });
+  }
+});
+
+// PUT Bulk assign/remove a badge for many products (Admin). Defined before '/:id'.
+router.put('/bulk-badge', authenticateToken, requireAdmin, async (req: AuthRequest, res: Response) => {
+  const { productIds, badgeId } = req.body || {};
+  if (!Array.isArray(productIds) || productIds.length === 0) {
+    return res.status(400).json({ error: 'Provide one or more product IDs.' });
+  }
+  const ids = [...new Set(productIds.map((v: any) => String(v)).filter(Boolean))].slice(0, 200);
+  if (ids.length === 0) return res.status(400).json({ error: 'Provide one or more product IDs.' });
+  if (productIds.length > 200) return res.status(400).json({ error: 'You can update at most 200 products at once.' });
+  const bId = badgeId === null || badgeId === '' || badgeId === undefined ? null : String(badgeId).slice(0, 255);
+
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    if (bId) {
+      const [b] = await conn.execute('SELECT id FROM badges WHERE id = ?', [bId]);
+      if ((b as any[]).length === 0) { await conn.rollback(); return res.status(400).json({ error: 'Selected badge was not found.' }); }
+    }
+    const ph = ids.map(() => '?').join(',');
+    const [result] = await conn.execute(`UPDATE products SET badgeId = ? WHERE id IN (${ph})`, [bId, ...ids]);
+    await conn.commit();
+    res.json({ success: true, updated: (result as any).affectedRows ?? 0 });
+  } catch (e: any) {
+    await conn.rollback();
+    if (['ER_BAD_FIELD_ERROR', 'ER_NO_SUCH_TABLE'].includes(e?.code)) {
+      return res.status(503).json({ error: 'Badges are not enabled yet. Run migration 003_add_product_badges.sql.' });
+    }
+    res.status(500).json({ error: 'Unable to complete this request.' });
+  } finally {
+    conn.release();
   }
 });
 
@@ -386,6 +423,7 @@ router.post('/', authenticateToken, requireAdmin, async (req: AuthRequest, res: 
     await conn.commit();
     triggerSitemapRevalidation();
 
+    await applyBadgeId(pool, id, body); // post-commit, migration-safe
     const newProduct = await getFullProduct(pool, id, true);
     res.status(201).json(newProduct);
   } catch (err: any) {
@@ -543,6 +581,7 @@ router.put('/:id', authenticateToken, requireAdmin, async (req: AuthRequest, res
 
     await conn.commit();
     triggerSitemapRevalidation();
+    await applyBadgeId(pool, req.params.id, req.body); // post-commit, migration-safe
     res.json(await getFullProduct(pool, req.params.id, true));
   } catch (err: any) {
     await conn.rollback();

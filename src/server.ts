@@ -22,6 +22,7 @@ import mysqlOrderRoutes from './mysql-routes/orders.js';
 import mysqlProductRoutes from './mysql-routes/products.js';
 import bundlesRouter from './mysql-routes/bundles.js';
 import audioReviewsRouter from './mysql-routes/audioReviews.js';
+import badgesRouter from './mysql-routes/badges.js';
 
 import { exec } from 'child_process';
 import { promisify } from 'util';
@@ -143,7 +144,7 @@ app.get('/api/health', async (_req: Request, res: Response) => {
   }
 });
 
-for(const router of [adminRoutes,featureRoutes,mysqlContactRoutes,mysqlCouponRoutes,mysqlSettingsRoutes,mysqlGlobalAttributeRoutes,mysqlCategoryRoutes,mysqlAuthRoutes,mysqlReviewRoutes,mysqlOrderRoutes,mysqlProductRoutes,bundlesRouter,audioReviewsRouter,uploadRoutes])wrapAsyncRouter(router);
+for(const router of [adminRoutes,featureRoutes,mysqlContactRoutes,mysqlCouponRoutes,mysqlSettingsRoutes,mysqlGlobalAttributeRoutes,mysqlCategoryRoutes,mysqlAuthRoutes,mysqlReviewRoutes,mysqlOrderRoutes,mysqlProductRoutes,bundlesRouter,audioReviewsRouter,badgesRouter,uploadRoutes])wrapAsyncRouter(router);
 app.use('/api/orders', (req,res,next)=>req.method==='POST'?limiterForOrders(req,res,next):next());
 app.use('/api/reviews', (req,res,next)=>req.method==='POST'?limiterForReviews(req,res,next):next());
 app.use('/api/contact', (req,res,next)=>req.method==='POST'?limiterForContact(req,res,next):next());
@@ -165,6 +166,7 @@ app.use('/api/orders', mysqlOrderRoutes);
 app.use('/api/products', mysqlProductRoutes);
 app.use('/api/bundles',requireFeature('bundles'), bundlesRouter);
 app.use('/api/audio-reviews',requireFeature('audioReviews'), audioReviewsRouter);
+app.use('/api/badges', badgesRouter);
 app.use('/api/upload', uploadRoutes);
 
 app.use((_req,res)=>res.status(404).json({error:'Endpoint not found.'}));
