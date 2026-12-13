@@ -5,6 +5,7 @@ import { pool } from '../mysql-lib/db';
 import { authenticateToken,authenticateIfPresent,requireAdmin,AuthRequest } from '../middleware/auth.js';
 import { randomUUID } from 'crypto';
 import { validateBundleGallery, ensureBundleGallerySchema, getBundleGalleries, replaceBundleGallery, deleteBundleGallery } from '../mysql-lib/bundleGallery.js';
+import { resolveBadges, applyBadgeIdToTable } from '../lib/badges.js';
 
 const router = Router();
 
@@ -114,7 +115,12 @@ router.get('/',authenticateIfPresent,async (req, res) => {
       };
     });
 
-    res.json({ bundles: result });
+    // Attach a resolved custom badge (migration-safe; storefront gets only active, non-expired badges).
+    const isAdminRead = ['admin', 'super_admin'].includes((req as AuthRequest).user?.role || '') && req.headers['x-leva-storefront'] !== '1';
+    const badgeMap = await resolveBadges(pool, bundlesArray.map(b => b.badgeId), !isAdminRead);
+    const withBadges = result.map(b => ({ ...b, badgeId: b.badgeId ?? null, badge: b.badgeId ? (badgeMap.get(b.badgeId) || null) : null }));
+
+    res.json({ bundles: withBadges });
   } catch (error: any) {
     console.error('Error fetching bundles:', error);
     res.status(500).json({ error: 'Failed to fetch bundles' });
@@ -193,11 +199,16 @@ router.get('/:slug', authenticateIfPresent, async (req, res) => {
       currentPrice = originalTotalPrice - (originalTotalPrice * (Number(bundle.discountPercent || 0) / 100));
     }
 
+    const isAdminRead = isAdmin && req.headers['x-leva-storefront'] !== '1';
+    const badgeMap = await resolveBadges(pool, [bundle.badgeId], !isAdminRead);
+
     res.json({
       ...bundle,
       galleryImages: galleries.get(bundle.id) || [],
       isActive: bundle.isActive === 1 || bundle.isActive === true,
       isBestseller: bundle.isBestseller === 1 || bundle.isBestseller === true,
+      badgeId: bundle.badgeId ?? null,
+      badge: bundle.badgeId ? (badgeMap.get(bundle.badgeId) || null) : null,
       originalTotalPrice,
       currentPrice,
       products: items
@@ -289,6 +300,7 @@ router.post('/', authenticateToken, requireAdmin, async (req, res) => {
 
     await replaceBundleGallery(conn, bundleId, galleryImages);
     await conn.commit();
+    await applyBadgeIdToTable(pool, 'bundles', bundleId, req.body); // post-commit, migration-safe
     triggerSitemapRevalidation();
     res.status(201).json({ success: true, bundleId });
   } catch (error: any) {
@@ -388,6 +400,7 @@ router.put('/:id', authenticateToken, requireAdmin, async (req, res) => {
 
     if (galleryImages !== undefined) await replaceBundleGallery(conn, id, galleryImages);
     await conn.commit();
+    await applyBadgeIdToTable(pool, 'bundles', id, req.body); // post-commit, migration-safe
     triggerSitemapRevalidation();
     res.json({ success: true });
   } catch (error: any) {

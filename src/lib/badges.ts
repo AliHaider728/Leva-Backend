@@ -106,13 +106,42 @@ export async function attachBadges(conn: any, products: any[], storefront: boole
  * column (pre-migration) or an invalid/removed badge never blocks the save.
  */
 export async function applyBadgeId(conn: any, productId: string, body: Record<string, any>) {
+  return applyBadgeIdToTable(conn, 'products', productId, body);
+}
+
+/**
+ * Generic version of applyBadgeId for any table that has a nullable `badgeId`
+ * column (e.g. `bundles`). Migration-safe: a missing column/table or an FK to a
+ * removed badge never blocks the save.
+ */
+export async function applyBadgeIdToTable(conn: any, table: 'products' | 'bundles', rowId: string, body: Record<string, any>) {
   if (!('badgeId' in body)) return;
   const raw = body.badgeId;
   const badgeId = raw === null || raw === '' || raw === undefined ? null : String(raw).slice(0, 255);
   try {
-    await conn.execute('UPDATE products SET badgeId = ? WHERE id = ?', [badgeId, productId]);
+    await conn.execute(`UPDATE \`${table}\` SET badgeId = ? WHERE id = ?`, [badgeId, rowId]);
   } catch (e: any) {
     // Tolerate: column/table missing, or FK to a non-existent badge.
     if (!isBadgesMissing(e) && !['ER_NO_REFERENCED_ROW', 'ER_NO_REFERENCED_ROW_2'].includes(e?.code)) throw e;
   }
+}
+
+/**
+ * Resolve a set of badgeIds to normalized badge objects, keyed by id.
+ * storefront=true returns only active, non-expired badges. Missing table/column
+ * → empty map (no throw), so reads keep working before migration 003/005.
+ */
+export async function resolveBadges(conn: any, badgeIds: (string | null | undefined)[], storefront: boolean) {
+  const ids = [...new Set(badgeIds.filter((x): x is string => !!x))];
+  const byId = new Map<string, any>();
+  if (ids.length === 0) return byId;
+  try {
+    const ph = ids.map(() => '?').join(',');
+    const activeSQL = storefront ? 'AND isActive = 1 AND (endsAt IS NULL OR endsAt > NOW())' : '';
+    const [rows] = await conn.execute(`SELECT ${BADGE_COLS} FROM badges WHERE id IN (${ph}) ${activeSQL}`, ids);
+    (rows as any[]).forEach(b => byId.set(b.id, normalizeBadgeRow(b)));
+  } catch (e: any) {
+    if (!isBadgesMissing(e)) throw e;
+  }
+  return byId;
 }
