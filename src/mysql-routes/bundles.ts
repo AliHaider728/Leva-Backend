@@ -92,7 +92,9 @@ router.get('/',authenticateIfPresent,async (req, res) => {
         };
       });
 
-      const originalTotalPrice = items.reduce((sum, item) => sum + (Number(item.price) * item.bundle_quantity), 0);
+      // Bundle base/original price uses each product's REGULAR price (originalPrice),
+      // never its sale price. Falls back to price when no regular price is set.
+      const originalTotalPrice = items.reduce((sum, item) => sum + (Math.max(Number(item.originalPrice) || 0, Number(item.price) || 0) * item.bundle_quantity), 0);
       let currentPrice = originalTotalPrice;
       if (bundle.discountType === 'percentage') {
         currentPrice = originalTotalPrice * (1 - (Number(bundle.discountValue || bundle.discountPercent || 0) / 100));
@@ -186,7 +188,9 @@ router.get('/:slug', authenticateIfPresent, async (req, res) => {
       variants: variantsByProduct.get(p.id) || []
     }));
 
-    const originalTotalPrice = items.reduce((sum, item) => sum + (Number(item.price) * item.bundle_quantity), 0);
+    // Bundle base/original price uses each product's REGULAR price (originalPrice),
+    // never its sale price. Falls back to price when no regular price is set.
+    const originalTotalPrice = items.reduce((sum, item) => sum + (Math.max(Number(item.originalPrice) || 0, Number(item.price) || 0) * item.bundle_quantity), 0);
 
     let currentPrice = originalTotalPrice;
     if (bundle.discountType === 'percentage') {
